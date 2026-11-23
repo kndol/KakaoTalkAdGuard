@@ -210,12 +210,9 @@ BOOL CheckStartup(HINSTANCE hInst, HWND hWnd) {
 	g_bUpdateBannerAdRegistry = (RegQueryValueExW(key, REG_UPDATEBANNARADREG, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue != 0);
 
 	// 광고 검사 주기(ms): 값이 없거나 범위를 벗어나면 현재 값 유지
-	dwValue = 0;
-	dwDataSize = sizeof(DWORD);
-	if (RegQueryValueExW(key, REG_UPDATERATE, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwType == REG_DWORD
-		&& dwValue >= UPDATERATE_MIN && dwValue <= UPDATERATE_MAX) {
+	dwValue = g_iUpdateRate;
+	if (RegQueryValueExW(key, REG_UPDATERATE, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue >= UPDATERATE_MIN && dwValue <= UPDATERATE_MAX)
 		g_iUpdateRate = dwValue;
-	}
 
 	RegCloseKey(key);
 
