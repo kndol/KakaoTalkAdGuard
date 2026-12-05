@@ -9,7 +9,13 @@
 !define PRODUCT_FULLNAME "KakaoTalk AdGuard"
 !define PRODUCT_NAME "KakaoTalkAdGuard"
 !define PRODUCT_COMMENTS "카카오톡 윈도 버전용 광고 제거 프로그램"
-!define PRODUCT_VERSION "1.0.2.0"
+;버전은 빌드된 실행 파일의 PRODUCTVERSION에서 가져옴 (KakaoTalkAdGuard.rc의 VS_VERSION_INFO).
+!getdllversion /productversion "..\Release\x64\KakaoTalkAdGuard.x64.exe" VerX64_
+!getdllversion /productversion "..\Release\win32\KakaoTalkAdGuard.x86.exe" VerX86_
+!define PRODUCT_VERSION "${VerX64_1}.${VerX64_2}.${VerX64_3}.${VerX64_4}"
+!if "${PRODUCT_VERSION}" != "${VerX86_1}.${VerX86_2}.${VerX86_3}.${VerX86_4}"
+    !error "x64와 x86 실행 파일의 버전이 다릅니다: ${PRODUCT_VERSION} / ${VerX86_1}.${VerX86_2}.${VerX86_3}.${VerX86_4}. 두 플랫폼을 모두 다시 빌드하세요."
+!endif
 !define BUILD_ARCH "x64"
 !define PRODUCT_PUBLISHER "loopback.kr / KnDol Soft"
 !define PRODUCT_DIR_REGKEY "Software\${PRODUCT_NAME}"
@@ -478,12 +484,25 @@ Section Uninstall
     SendMessage $0 ${WM_CLOSE} 0 0
     notRunning:
 
+    ;카카오톡 연동 작업 정리. 조용히 제거(업데이트·재설치)할 때는 새 버전이 같은 경로에 다시 설치되므로 남겨 둠.
+    ;연동을 켠 적이 없으면 관리자 권한을 묻지 않음.
+    ${IfNot} ${Silent}
+        IfFileExists "$INSTDIR\${PRODUCT_NAME}.exe" 0 +2
+        ExecWait '"$INSTDIR\${PRODUCT_NAME}.exe" --link-uninstall'
+    ${EndIf}
+
     Delete "$INSTDIR\Uninstall.exe"
     RMDir /r "$SMPROGRAMS\${PRODUCT_FULLNAME}"
     RMDir /r "$INSTDIR"
     DeleteRegKey SHCTX "${PRODUCT_UNINST_KEY}"
-    DeleteRegKey SHCTX "${PRODUCT_DIR_REGKEY}"
+    ;현재 사용자용 설치면 이 키(HKCU)에 프로그램 설정도 함께 있으므로 설치 정보만 지우고, 빈 키일 때만 키를 지움.
+    DeleteRegValue SHCTX "${PRODUCT_DIR_REGKEY}" "InstallPath"
+    DeleteRegValue SHCTX "${PRODUCT_DIR_REGKEY}" "InstallMode"
+    DeleteRegKey /ifempty SHCTX "${PRODUCT_DIR_REGKEY}"
+    ;프로그램 설정은 물어보고 지움. 조용히 제거(업데이트·재설치)할 때는 남겨 둠.
+    MessageBox MB_YESNO|MB_ICONQUESTION "${PRODUCT_FULLNAME}의 설정도 지울까요?$\n$\n[예] 설정을 모두 지웁니다.$\n[아니오] 다시 설치할 때 그대로 쓸 수 있도록 설정을 남겨 둡니다." /SD IDNO IDNO keepSettings
     DeleteRegKey HKCU "${PRODUCT_DIR_REGKEY}"
+    keepSettings:
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCT_NAME}"
     SetAutoClose true
 SectionEnd

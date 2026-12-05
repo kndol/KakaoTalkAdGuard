@@ -1,12 +1,15 @@
 ﻿#include "framework.h"
 #include "KakaoTalkAdGuard.h"
-#include <winhttp.h>
+#include "KakaoLink.h"
+#include "Updater.h"
 #include <commctrl.h>
+#include <commdlg.h>
 #include <string>
 #include <vector>
 #include <chrono>
-#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "version.lib") // VerQueryValueW
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "comdlg32.lib")
 // 환경 설정 창의 컨트롤에 비주얼 스타일 적용
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -22,6 +25,8 @@ BOOL            g_bHideTrayIcon = false;
 BOOL            g_bUpdateBannerAdRegistry = false;
 BOOL            g_bShowUpdateBalloon = true;
 BOOL            g_bOpenUpdatePage = true;
+BOOL            g_bLinkKakaoTalk = false;    // 카카오톡과 함께 실행/종료
+BOOL            g_bLaunchedByKakao = false;  // 카카오톡 시작으로 실행됨 (--kakao)
 NOTIFYICONDATA  g_stNID = {sizeof(g_stNID)};
 HWND            g_hSettingsDlg = NULL;
 
@@ -40,6 +45,9 @@ BOOL             DeleteTrayIcon(NOTIFYICONDATA nid);
 VOID             ShowContextMenu(HWND hwnd, POINT pt);
 BOOL             ShowNewUpdateBalloon(LPCWSTR title, LPCWSTR msg);
 VOID             SetLUDForAllSubkeys();
+VOID             StartKakaoWatch(HWND hWnd, BOOL bKakaoSeen);
+VOID             SyncKakaoLinkState();
+static HWND      s_hKakaoWatchWnd = NULL; // 카카오톡 종료 감시를 하는 창 (중복 실행이면 NULL)
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 VOID CALLBACK    TimerProc(HWND hwnd, UINT message, UINT idEvent, DWORD dwTimer);
 // 스레드에서 실행될 함수
@@ -50,7 +58,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR 
 	if (lpCmdLine != L"") {
 		g_szCmdLine = lpCmdLine;
 	}
-	
+	int argc = 0;
+	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+	if (argv) {
+		// 관리자 권한으로 다시 실행된 경우: 카카오톡 연동 작업만 등록/해제하고 끝냄
+		DWORD dwExitCode;
+		if (HandleKakaoLinkCommand(argc, argv, &dwExitCode)) {
+			LocalFree(argv);
+			return (int) dwExitCode;
+		}
+		// 임시 폴더에 복사된 자신으로 실행된 경우: 설치 파일로 업데이트하고 새 버전을 실행한 뒤 끝냄
+		if (HandleUpdateCommand(argc, argv, &dwExitCode)) {
+			LocalFree(argv);
+			return (int) dwExitCode;
+		}
+		CleanupAfterUpdate(argc, argv); // --after-update면 이전 프로세스가 끝나기를 기다림
+		for (int i = 1; i < argc; ++i) {
+			if (lstrcmpiW(argv[i], LINK_ARG_KAKAO) == 0) g_bLaunchedByKakao = TRUE;
+		}
+		LocalFree(argv);
+	}
+
 	// Load resources
 	LoadStringW(hInstance, IDS_APP_TITLE, g_szTitle, MAX_LOADSTRING);
 	if (lstrcmpW(g_szCmdLine, L"--restore_tray") == 0) {
@@ -123,10 +151,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		bClose = CheckMultipleExecution(g_hInst, hWnd, g_szWindowClass);
 		CheckStartup(g_hInst, hWnd); // 저장된 광고 검사 주기를 읽은 뒤 타이머 시작
 		hTimer = (HANDLE) SetTimer(hWnd, 1, g_iUpdateRate, (TIMERPROC) TimerProc);
+		if (!bClose && !bRestoretray) {
+			s_hKakaoWatchWnd = hWnd; // 이후 작업 스케줄러 상태에 맞춰 연동 설정이 바뀌면 감시도 함께 켜고 끔
+			if (g_bLinkKakaoTalk) {
+				// 카카오톡 시작으로 실행됐으면 카카오톡이 이미 떠 있는 것으로 봄
+				StartKakaoWatch(hWnd, g_bLaunchedByKakao);
+			}
+		}
 		if (!g_bHideTrayIcon && !bClose && !bRestoretray) {
 			CreateTrayIcon(hWnd, &g_stNID);
 		}
-		if (g_bShowUpdateBalloon || g_bOpenUpdatePage)
+		if (!bClose && (g_bShowUpdateBalloon || g_bOpenUpdatePage)) // 곧 끝날 중복 실행은 업데이트 확인 안 함
 			CreateThread(NULL, 0, GitHubCheckThread, (LPVOID)hWnd, 0, NULL);
 		break;
 	case WM_NOTIFYCALLBACK:
@@ -171,6 +206,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		// 프로그램 종료 시 배너 광고 막기 시도
 		SetLUDForAllSubkeys();
 		KillTimer(hWnd, 1);
+		KillTimer(hWnd, TIMER_KAKAOWATCH);
 		DeleteTrayIcon(g_stNID);
 		PostQuitMessage(0);
 		break;
@@ -214,7 +250,14 @@ BOOL CheckStartup(HINSTANCE hInst, HWND hWnd) {
 	if (RegQueryValueExW(key, REG_UPDATERATE, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue >= UPDATERATE_MIN && dwValue <= UPDATERATE_MAX)
 		g_iUpdateRate = dwValue;
 
+	dwValue = 0;
+	dwDataSize = sizeof(DWORD);
+	g_bLinkKakaoTalk = (RegQueryValueExW(key, REG_LINKKAKAOTALK, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue != 0);
+
 	RegCloseKey(key);
+
+	// 작업 스케줄러에서 연동 작업을 직접 지우거나 만든 경우 설정을 실제 상태에 맞춤
+	SyncKakaoLinkState();
 
 	// 배너 광고 막기
 	SetLUDForAllSubkeys();
@@ -273,6 +316,74 @@ VOID ShowSettingsDialog(HWND hWnd) {
 	DialogBoxW(g_hInst, MAKEINTRESOURCE(IDD_SETTINGS), hWnd, SettingsDlgProc);
 }
 
+// 카카오톡 종료 감시 시작. bKakaoSeen이 FALSE면 카카오톡이 한 번 보인 뒤부터 종료를 감시
+static BOOL      s_bKakaoSeen = FALSE;
+static ULONGLONG s_ullKakaoGoneSince = 0; // 카카오톡이 없어진 것을 처음 본 시각 (0이면 실행 중)
+VOID StartKakaoWatch(HWND hWnd, BOOL bKakaoSeen) {
+	s_bKakaoSeen = bKakaoSeen;
+	s_ullKakaoGoneSince = 0;
+	SetTimer(hWnd, TIMER_KAKAOWATCH, KAKAOWATCH_INTERVAL, (TIMERPROC) TimerProc);
+}
+
+// 연동 설정(레지스트리)을 작업 스케줄러에 연동 작업이 있는지에 맞춤
+// 작업을 확인하지 못하면(권한 부족 등) 설정을 그대로 둠
+VOID SyncKakaoLinkState() {
+	LinkTaskState state = QueryKakaoLinkTask(TRUE); // '사용 안 함'으로 바꾼 작업은 꺼진 것으로 봄
+	if (state == LINK_TASK_UNKNOWN) return;
+	BOOL bTaskExists = (state == LINK_TASK_PRESENT);
+	if (bTaskExists == g_bLinkKakaoTalk) return;
+
+	WriteConfigBool(REG_LINKKAKAOTALK, bTaskExists);
+	g_bLinkKakaoTalk = bTaskExists;
+	if (s_hKakaoWatchWnd == NULL) return; // 프로그램 시작 중이면 WM_CREATE에서 감시 시작 여부를 정함
+	if (bTaskExists) {
+		StartKakaoWatch(s_hKakaoWatchWnd, FALSE);
+	} else {
+		KillTimer(s_hKakaoWatchWnd, TIMER_KAKAOWATCH);
+	}
+}
+
+// 카카오톡 연동 켜기/끄기 (관리자 권한으로 작업 등록/해제). 실패하거나 취소하면 설정을 바꾸지 않음
+static VOID ChangeKakaoLink(HWND hDlg, BOOL bEnable) {
+	std::wstring kakaoPath;
+	if (bEnable && !FindKakaoTalkPath(kakaoPath)) {
+		// 실행 중인 카카오톡도, 설치 정보도 없으면 직접 고르게 함
+		WCHAR szFile[MAX_PATH] = L"KakaoTalk.exe";
+		WCHAR szTitle[MAX_LOADSTRING];
+		LoadStringW(g_hInst, IDS_SELECT_KAKAOTALK, szTitle, MAX_LOADSTRING);
+		OPENFILENAMEW ofn = {sizeof(ofn)};
+		ofn.hwndOwner = hDlg;
+		ofn.lpstrFilter = L"KakaoTalk.exe\0KakaoTalk.exe\0";
+		ofn.lpstrFile = szFile;
+		ofn.nMaxFile = MAX_PATH;
+		ofn.lpstrTitle = szTitle;
+		ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+		if (!GetOpenFileNameW(&ofn)) return;
+		kakaoPath = szFile;
+	}
+
+	DWORD dwResult = RequestKakaoLink(hDlg, bEnable, kakaoPath.c_str());
+	if (dwResult == ERROR_CANCELLED) return; // UAC 창에서 취소
+	if (dwResult != ERROR_SUCCESS) {
+		WCHAR szFormat[MAX_LOADSTRING];
+		WCHAR szMsg[MAX_LOADSTRING + 16];
+		WCHAR szTitle[MAX_LOADSTRING];
+		LoadStringW(g_hInst, IDS_MSGBOX_LINK_FAILED, szFormat, MAX_LOADSTRING);
+		LoadStringW(g_hInst, IDS_APP_NAME, szTitle, MAX_LOADSTRING);
+		swprintf_s(szMsg, szFormat, dwResult);
+		MessageBox(hDlg, szMsg, szTitle, MB_ICONWARNING);
+		return;
+	}
+
+	WriteConfigBool(REG_LINKKAKAOTALK, bEnable);
+	g_bLinkKakaoTalk = bEnable;
+	if (bEnable) {
+		StartKakaoWatch(g_hWnd, FALSE);
+	} else {
+		KillTimer(g_hWnd, TIMER_KAKAOWATCH);
+	}
+}
+
 // 환경 설정 창에서 '확인'을 눌렀을 때 바뀐 항목만 반영
 static VOID ApplySettings(HWND hDlg) {
 	BOOL bAutoStartup = (IsDlgButtonChecked(hDlg, IDC_CHK_AUTOSTARTUP) == BST_CHECKED);
@@ -300,6 +411,10 @@ static VOID ApplySettings(HWND hDlg) {
 		g_iUpdateRate = iUpdateRate;
 		SetTimer(g_hWnd, 1, g_iUpdateRate, (TIMERPROC) TimerProc); // 같은 ID로 다시 걸면 주기만 바뀜
 	}
+	BOOL bLinkKakaoTalk = (IsDlgButtonChecked(hDlg, IDC_CHK_LINKKAKAOTALK) == BST_CHECKED);
+	if (bLinkKakaoTalk != g_bLinkKakaoTalk) {
+		ChangeKakaoLink(hDlg, bLinkKakaoTalk);
+	}
 	// 트레이 아이콘을 숨기면 이 창을 다시 열 수 없으므로 마지막에 안내 메시지와 함께 처리
 	if (bHideTrayIcon && !g_bHideTrayIcon) {
 		HideTrayIcon(g_hInst, hDlg, g_stNID);
@@ -315,8 +430,10 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM 
 		SendMessage(hDlg, WM_SETICON, ICON_BIG, (LPARAM) hIcon);
 		SendMessage(hDlg, WM_SETICON, ICON_SMALL, (LPARAM) hIcon);
 
+		SyncKakaoLinkState(); // 실행 중에 작업 스케줄러에서 작업을 지웠을 수 있음
 		CheckDlgButton(hDlg, IDC_CHK_AUTOSTARTUP, g_bAutoStartup ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_HIDETRAYICON, g_bHideTrayIcon ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(hDlg, IDC_CHK_LINKKAKAOTALK, g_bLinkKakaoTalk ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_UPDATEBANNERADREGISTRY, g_bUpdateBannerAdRegistry ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_SHOWUPDATEBALLOON, g_bShowUpdateBalloon ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_OPENNEWVERSIONPAGE, g_bOpenUpdatePage ? BST_CHECKED : BST_UNCHECKED);
@@ -379,11 +496,14 @@ BOOL HideTrayIcon(HINSTANCE hInst, HWND hWnd, NOTIFYICONDATA nid) {
 BOOL CheckMultipleExecution(HINSTANCE hInst, HWND hWnd, WCHAR szWindowClass[MAX_LOADSTRING]) {
 	CreateMutex(NULL, TRUE, szWindowClass);
 	if (GetLastError() == ERROR_ALREADY_EXISTS) {
-		WCHAR msgboxIsRunning[MAX_LOADSTRING];
-		WCHAR msgboxTitle[MAX_LOADSTRING];
-		LoadStringW(hInst, IDS_MSGBOX_ISRUNNING, msgboxIsRunning, MAX_LOADSTRING);
-		LoadStringW(g_hInst, IDS_APP_NAME, msgboxTitle, MAX_LOADSTRING);
-		MessageBox(hWnd, msgboxIsRunning, msgboxTitle, MB_ICONWARNING);
+		// 카카오톡 시작으로 실행된 경우에는 이미 실행 중이어도 알리지 않고 조용히 끝냄
+		if (!g_bLaunchedByKakao) {
+			WCHAR msgboxIsRunning[MAX_LOADSTRING];
+			WCHAR msgboxTitle[MAX_LOADSTRING];
+			LoadStringW(hInst, IDS_MSGBOX_ISRUNNING, msgboxIsRunning, MAX_LOADSTRING);
+			LoadStringW(g_hInst, IDS_APP_NAME, msgboxTitle, MAX_LOADSTRING);
+			MessageBox(hWnd, msgboxIsRunning, msgboxTitle, MB_ICONWARNING);
+		}
 		PostQuitMessage(0);
 		return 1;
 	}
@@ -419,14 +539,32 @@ BOOL DeleteTrayIcon(NOTIFYICONDATA nid) {
 	return Shell_NotifyIcon(NIM_DELETE, &nid);
 }
 
+BOOL GetAppVersion(LPWSTR szVersion, size_t cchVersion) {
+	// 자기 모듈의 버전 리소스를 직접 읽음 (VerQueryValue가 쓸 수 있도록 복사본에서 조회)
+	HRSRC hRes = FindResourceW(g_hInst, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
+	if (!hRes) return FALSE;
+	HGLOBAL hData = LoadResource(g_hInst, hRes);
+	DWORD size = SizeofResource(g_hInst, hRes);
+	LPVOID pRes = hData ? LockResource(hData) : NULL;
+	if (!pRes || size == 0) return FALSE;
+	std::vector<BYTE> copy((LPBYTE) pRes, (LPBYTE) pRes + size);
+
+	VS_FIXEDFILEINFO* pInfo = NULL;
+	UINT len = 0;
+	if (!VerQueryValueW(copy.data(), L"\\", (LPVOID*) &pInfo, &len) || !pInfo || len < sizeof(VS_FIXEDFILEINFO)) return FALSE;
+	return swprintf_s(szVersion, cchVersion, L"%u.%u.%u.%u",
+		HIWORD(pInfo->dwProductVersionMS), LOWORD(pInfo->dwProductVersionMS),
+		HIWORD(pInfo->dwProductVersionLS), LOWORD(pInfo->dwProductVersionLS)) > 0;
+}
+
 void ShowContextMenu(HWND hwnd, POINT pt) {
 	HMENU hMenu;
 	WCHAR szAppName[MAX_LOADSTRING];
-	WCHAR szVersion[MAX_LOADSTRING];
+	WCHAR szVersion[MAX_LOADSTRING] = L"";
 	WCHAR szFullAppName[MAX_LOADSTRING];
 	szFullAppName[0] = L'\0';
 	LoadStringW(g_hInst, IDS_APP_NAME, szAppName, MAX_LOADSTRING);
-	LoadStringW(g_hInst, IDS_APP_VERSION, szVersion, MAX_LOADSTRING);
+	GetAppVersion(szVersion, MAX_LOADSTRING);
 	wcscpy_s(szFullAppName, szAppName);
 	wcscat_s(szFullAppName, L" ");
 	wcscat_s(szFullAppName, szVersion);
@@ -446,40 +584,9 @@ void ShowContextMenu(HWND hwnd, POINT pt) {
 	DestroyMenu(hMenu);
 }
 
-/*
-BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lparam) {
-	DWORD pid = 0;
-	GetWindowThreadProcessId(hwnd, &pid);
-	if ((DWORD) lparam == pid) {
-		return FALSE; // found
-	} else {
-		return TRUE; // continue
-	}
-}
-*/
-
 HWND hKakaoTalkMain;
 HWND hAdFit;
 RECT RectKakaoTalkMain;
-
-/*
-BOOL CALLBACK EnumWindowProc(HWND hwnd, LPARAM lParam) {
-	WCHAR className[256];
-	GetClassName(hwnd, className, 256);
-
-	WCHAR windowText[256] = L"";
-	GetWindowText(hwnd, windowText, 256);
-
-	if (wcscmp(className, L"EVA_Window_Dblclk") == 0) {
-		HWND hBannerAdChild = FindWindowEx(hwnd, NULL, L"BannerAdContainer", L"");
-		if (hBannerAdChild != NULL) {
-			ShowWindow(hwnd, SW_HIDE);
-			return TRUE;
-		}
-	}	
-	return TRUE;
-}
-*/
 
 BOOL CALLBACK EnumChildProcFromMainWin(HWND hwnd, LPARAM lParam) {
 	WCHAR className[256] = L"";
@@ -542,9 +649,7 @@ BOOL CALLBACK EnumChildProcFromSubWin(HWND hwnd, LPARAM lParam) {
 			parentHandle = GetParent(parentHandle);
 			ShowWindow(parentHandle, SW_HIDE);
 			SetWindowPos(parentHandle, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE);
-//			return FALSE;
 		}
-//		return TRUE;
 	}
 	return TRUE;
 }
@@ -586,150 +691,55 @@ void SetLUDForAllSubkeys() {
 
 VOID CALLBACK TimerProc(HWND hwnd, UINT message, UINT idEvent, DWORD dwTimer) {
 	switch (idEvent) {
-	case 1: // Remove KakaoTalk ADs
-		// Find main handle
-		const WCHAR* kakaoTalkNames[] = {L"카카오톡", L"カカオトーク", L"KakaoTalk"};
-		int numNames = sizeof(kakaoTalkNames) / sizeof(kakaoTalkNames[0]);
-		for (int i = 0; i < numNames; ++i) {
-			hKakaoTalkMain = FindWindow(L"EVA_Window_Dblclk", kakaoTalkNames[i]);
-			if (hKakaoTalkMain != NULL)
+		case TIMER_KAKAOWATCH: // 카카오톡 연동: 카카오톡이 끝나면 함께 종료
+		{
+			if (IsKakaoTalkRunning()) {
+				s_bKakaoSeen = TRUE;
+				s_ullKakaoGoneSince = 0;
 				break;
-		}
-		if (hKakaoTalkMain != NULL) // 카카오톡이 실행되어 있지 않으면 진행 안 함
-		{
-			// 카카오톡 메인 창 광고 막기
-			hAdFit = FindWindow(L"EVA_Window_Dblclk", L"");
-			if (hAdFit != NULL && IsWindowVisible(hAdFit)) { // 광고 창이 보일 때만 진행
-				EnumChildWindows(hAdFit, EnumChildProcFromSubWin, NULL);
 			}
-			if (IsWindowVisible(hKakaoTalkMain)) { // 카카오톡 메인 창이 보일 때만 진행
-				GetWindowRect(hKakaoTalkMain, &RectKakaoTalkMain);
-				EnumChildWindows(hKakaoTalkMain, EnumChildProcFromMainWin, NULL);
+			if (!s_bKakaoSeen) break;
+			// 카카오톡을 다시 실행하면 KakaoTalk.exe가 잠깐 떴다 사라지므로, 
+			// 카카오톡이 없어진 뒤 KAKAOWATCH_GRACE(2초)가 지나야 프로그램 종료하게 함
+			ULONGLONG ullNow = GetTickCount64();
+			if (s_ullKakaoGoneSince == 0) s_ullKakaoGoneSince = ullNow;
+			// 환경 설정 창이 열려 있으면 닫힐 때까지 기다림
+			if (ullNow - s_ullKakaoGoneSince >= KAKAOWATCH_GRACE && g_hSettingsDlg == NULL && !IsUpdateInProgress()) {
+				KillTimer(hwnd, TIMER_KAKAOWATCH);
+				DestroyWindow(hwnd);
 			}
+			break;
 		}
-		break;
-	}
-}
-
-// GitHub Releases API에서 latest 정보를 가져오는 간단한 함수
-static bool HttpGetUtf8(const wchar_t* host, const wchar_t* path, std::string& outBody) {
-	HINTERNET hSession = WinHttpOpen(L"KakaoTalkAdGuard-Agent/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	if (!hSession) return false;
-	HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-	if (!hConnect) { WinHttpCloseHandle(hSession); return false; }
-
-	HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-	if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return false; }
-
-	// GitHub API 요구 헤더
-	WinHttpAddRequestHeaders(hRequest, L"User-Agent: KakaoTalkAdGuard\r\n", (ULONG)-1L, WINHTTP_ADDREQ_FLAG_ADD);
-	WinHttpAddRequestHeaders(hRequest, L"Accept: application/vnd.github.v3+json\r\n", (ULONG)-1L, WINHTTP_ADDREQ_FLAG_ADD);
-
-	BOOL bSend = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-	if (!bSend) { WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return false; }
-	if (!WinHttpReceiveResponse(hRequest, NULL)) { WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return false; }
-
-	std::vector<char> buffer;
-	DWORD dwRead = 0;
-	do {
-		DWORD dwAvailable = 0;
-		if (!WinHttpQueryDataAvailable(hRequest, &dwAvailable)) break;
-		if (dwAvailable == 0) break;
-		std::vector<char> chunk(dwAvailable);
-		if (!WinHttpReadData(hRequest, chunk.data(), dwAvailable, &dwRead) || dwRead == 0) break;
-		buffer.insert(buffer.end(), chunk.begin(), chunk.begin() + dwRead);
-	} while (dwRead != 0);
-
-	WinHttpCloseHandle(hRequest);
-	WinHttpCloseHandle(hConnect);
-	WinHttpCloseHandle(hSession);
-
-	// GitHub 응답은 UTF-8이므로 그대로 std::string에 저장
-	outBody.assign(buffer.begin(), buffer.end());
-	return true;
-}
-
-// GitHub에서 latest tag_name을 파싱하여 현재 버전과 비교하고 알림을 띄움
-BOOL CheckGitHubLatestUpdate(HWND hWnd) {
-	const wchar_t* host = L"api.github.com";
-	// 저장소: kndol/KakaoTalkAdGuard — 필요하면 변경
-	const wchar_t* path = L"/repos/kndol/KakaoTalkAdGuard/releases/latest";
-	const wchar_t* url = L"https://github.com/kndol/KakaoTalkAdGuard/releases/latest";
-	
-	std::string body;
-	if (!HttpGetUtf8(host, path, body)) return FALSE;
-
-	// 간단한 문자열 파싱: "tag_name":"v1.2.3"
-	const std::string key = "\"tag_name\":";
-	size_t pos = body.find(key);
-	if (pos == std::string::npos) return FALSE;
-	pos = body.find('"', pos + key.length());
-	if (pos == std::string::npos) return FALSE;
-	size_t start = pos + 1;
-	size_t end = body.find('"', start);
-	if (end == std::string::npos) return FALSE;
-	std::string latestTag = body.substr(start, end - start);
-
-	// 현재 애플리케이션 버전을 리소스에서 읽어서 비교 (wide -> utf8)
-	WCHAR currentVersionW[64] = L"";
-	LoadStringW(g_hInst, IDS_APP_VERSION, currentVersionW, ARRAYSIZE(currentVersionW));
-	// 변환: WCHAR(UTF-16) -> UTF-8
-	int utf8len = WideCharToMultiByte(CP_UTF8, 0, currentVersionW, -1, NULL, 0, NULL, NULL);
-	std::string currentVersion;
-	if (utf8len > 0) {
-		currentVersion.resize(utf8len - 1);
-		WideCharToMultiByte(CP_UTF8, 0, currentVersionW, -1, &currentVersion[0], utf8len, NULL, NULL);
-	}
-
-/*
-#ifdef _DEBUG
-	currentVersion = "1.0.0.15"; // 테스트
-	latestTag = "1.0.0.16";
-#endif // _DEBUG
-*/
-	if (!currentVersion.empty() && latestTag > currentVersion) {
-		// 추가 상세 알림: 메시지 박스로 새 버전과 다운로드 페이지 링크 제공
-		std::wstring msg, balloonMsg;
-		std::wstring latestTagW;
+		case 1: // Remove KakaoTalk ADs
 		{
-			// UTF-8 latestTag -> UTF-16
-			int wlen = MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), -1, NULL, 0);
-			latestTagW.resize((wlen > 0) ? (wlen - 1) : 0);
-			if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, latestTag.c_str(), -1, &latestTagW[0], wlen);
+			// Find main handle
+			const WCHAR* kakaoTalkNames[] = {L"카카오톡", L"カカオトーク", L"KakaoTalk"};
+			int numNames = sizeof(kakaoTalkNames) / sizeof(kakaoTalkNames[0]);
+			for (int i = 0; i < numNames; ++i) {
+				hKakaoTalkMain = FindWindow(L"EVA_Window_Dblclk", kakaoTalkNames[i]);
+				if (hKakaoTalkMain != NULL)
+					break;
+			}
+			if (hKakaoTalkMain != NULL) // 카카오톡이 실행되어 있지 않으면 진행 안 함
+			{
+				// 카카오톡 메인 창 광고 막기
+				hAdFit = FindWindow(L"EVA_Window_Dblclk", L"");
+				if (hAdFit != NULL && IsWindowVisible(hAdFit)) { // 광고 창이 보일 때만 진행
+					EnumChildWindows(hAdFit, EnumChildProcFromSubWin, NULL);
+				}
+				if (IsWindowVisible(hKakaoTalkMain)) { // 카카오톡 메인 창이 보일 때만 진행
+					GetWindowRect(hKakaoTalkMain, &RectKakaoTalkMain);
+					EnumChildWindows(hKakaoTalkMain, EnumChildProcFromMainWin, NULL);
+				}
+			}
+			break;
 		}
-		WCHAR msgNewTitle[MAX_LOADSTRING];
-		WCHAR msgNew1[MAX_LOADSTRING];
-		WCHAR msgNew2[MAX_LOADSTRING];
-		WCHAR msgCurVer[MAX_LOADSTRING];
-		WCHAR msgNewVer[MAX_LOADSTRING];
-		LoadStringW(g_hInst, IDS_NEWUPDATE_TITLE, msgNewTitle , MAX_LOADSTRING);
-		LoadStringW(g_hInst, IDS_NEWUPDATE_CONTENT, msgNew1, MAX_LOADSTRING);
-		LoadStringW(g_hInst, IDS_NEWUPDATE_OPENPAGE, msgNew2, MAX_LOADSTRING);
-		LoadStringW(g_hInst, IDS_CUR_VERSION, msgCurVer, MAX_LOADSTRING);
-		LoadStringW(g_hInst, IDS_NEW_VERSION, msgNewVer, MAX_LOADSTRING);
-
-		balloonMsg = msgNew1;
-		balloonMsg += L"\r\n\r\n";
-		balloonMsg += msgCurVer + std::wstring(currentVersion.begin(), currentVersion.end()) + L"\r\n";
-		balloonMsg += msgNewVer + latestTagW;
-		msg = balloonMsg + L"\r\n\r\n";
-		msg += msgNew2;
-
-		// release 페이지 열기
-		// 새 버전 존재: 트레이 풍선(정의된 함수 사용) 또는 메시지 박스
-		if (g_bShowUpdateBalloon)
-			ShowNewUpdateBalloon(L"", balloonMsg.c_str());
-		if (g_bOpenUpdatePage && MessageBox(hWnd, msg.c_str(), msgNewTitle, MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST) == IDYES)
-			ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
-		return TRUE;
 	}
-
-	return FALSE;
 }
 
 // 스레드 엔트리 포인트
 DWORD WINAPI GitHubCheckThread(LPVOID lpParam) {
 	HWND hWnd = (HWND)lpParam;
-	CheckGitHubLatestUpdate(hWnd);
+	CheckForUpdate(hWnd);
 	return 0;
 }
