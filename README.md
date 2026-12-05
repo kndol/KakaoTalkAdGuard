@@ -8,6 +8,8 @@ Ad removal tool for Windows KakaoTalk
 * Support Windows and Windows Server including all language versions
 * Support Autorun on system startup (installation version only)
 * Support Installer and Uninstaller
+* Launch and exit together with KakaoTalk (optional, administrator rights required to turn on or off)
+* Show release notes of a new version and install it after confirmation
 
 ## Command Line Arguments
 
@@ -27,6 +29,25 @@ Ad removal tool for Windows KakaoTalk
 ![Highlights](Docs/Highlights.png)
 
 ## Release notes
+
+### 1.1.0.0
+
+<sup>2026년 12월 6일</sup>
+
+* 카카오톡 연동 옵션 추가
+  * 카카오톡을 실행하면 KakaoTalk AdGuard가 함께 실행되고, 카카오톡을 끝내면 함께 종료됩니다.
+  * Windows 작업 스케줄러에 작업을 등록하는 방식이라 옵션을 켜고 끌 때 관리자 권한이 필요합니다.
+  * 카카오톡 실행을 알아채기 위해 감사 정책의 '프로세스 만들기(성공)' 항목을 켭니다. 연동을 끄면 원래 설정으로 되돌립니다.
+  * 작업 스케줄러에서 작업을 직접 지우면 환경 설정에서도 연동이 꺼진 것으로 표시됩니다.
+
+* 새 버전 업데이트 기능 추가
+  * 새 버전이 있으면 업데이트 내역을 보여 주고 설치할지 묻습니다.
+  * 내려받은 파일의 SHA-256 값을 확인한 뒤 설치합니다.
+  * 설치 버전은 설치 파일로, 독립 실행 버전은 실행 파일을 바꿔서 업데이트하며 설정은 그대로 남습니다.
+
+* 설치 제거 개선
+  * 설치 제거할 때 프로그램 설정도 지울지 묻습니다.
+  * 카카오톡 연동을 켜 둔 경우 작업 스케줄러의 연동 작업도 함께 지웁니다.
 
 ### 1.0.2.0
 
