@@ -66,14 +66,15 @@ struct Json {
 
 class JsonParser {
 public:
-	explicit JsonParser(const std::wstring& s) : m_s(s) {}
+	// 문자열을 복사해 둠: JsonParser parser(Utf8ToWide(body)); 처럼 임시 문자열을 넘겨도 안전하도록
+	explicit JsonParser(std::wstring s) : m_s(std::move(s)) {}
 	bool Parse(Json& out) {
 		if (!Value(out, 0)) return false;
 		Ws();
 		return m_i == m_s.size();
 	}
 private:
-	const std::wstring& m_s;
+	const std::wstring m_s;
 	size_t m_i = 0;
 
 	void Ws() { while (m_i < m_s.size() && (m_s[m_i] == L' ' || m_s[m_i] == L'\t' || m_s[m_i] == L'\r' || m_s[m_i] == L'\n')) ++m_i; }
