@@ -72,7 +72,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR 
 			LocalFree(argv);
 			return (int) dwExitCode;
 		}
-		CleanupAfterUpdate(argc, argv); // --after-update면 이전 프로세스가 끝나기를 기다림
+		// --after-update면 이전 프로세스가 끝나기를 기다린 뒤 업데이트 결과를 알리고 실행할지 물어봄
+		if (!CleanupAfterUpdate(argc, argv)) {
+			LocalFree(argv);
+			return 0;
+		}
 		for (int i = 1; i < argc; ++i) {
 			if (lstrcmpiW(argv[i], LINK_ARG_KAKAO) == 0) g_bLaunchedByKakao = TRUE;
 		}

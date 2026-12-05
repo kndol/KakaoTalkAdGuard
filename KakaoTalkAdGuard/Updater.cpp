@@ -584,7 +584,7 @@ DWORD StartInstall(UpdateInfo& info) {
 			MoveFileExW(oldPath.c_str(), exe.c_str(), 0);
 			return err;
 		}
-		if (!LaunchProcess(exe, std::wstring(UPDATE_ARG_AFTER) + L" " + pid)) {
+		if (!LaunchProcess(exe, std::wstring(UPDATE_ARG_AFTER) + L" " + pid + L" 0")) { // 0: 업데이트 성공
 			DWORD err = GetLastError();
 			MoveFileExW(exe.c_str(), info.downloadPath.c_str(), MOVEFILE_REPLACE_EXISTING);
 			MoveFileExW(oldPath.c_str(), exe.c_str(), 0);
@@ -813,16 +813,36 @@ BOOL HandleUpdateCommand(int argc, LPWSTR* argv, DWORD* pExitCode) {
 	RestoreRegValues(HKEY_CURRENT_USER, REG_CFG, config);
 	RestoreRegValues(HKEY_CURRENT_USER, REG_RUN, run);
 
+	// 새 버전(설치에 실패했으면 이전 버전)이 결과를 알리고 실행할지 물어봄
 	if (GetFileAttributesW(relaunch.c_str()) != INVALID_FILE_ATTRIBUTES) {
-		LaunchProcess(relaunch, std::wstring(UPDATE_ARG_AFTER) + L" " + std::to_wstring(GetCurrentProcessId()));
+		LaunchProcess(relaunch, std::wstring(UPDATE_ARG_AFTER) + L" " + std::to_wstring(GetCurrentProcessId())
+			+ L" " + std::to_wstring(*pExitCode));
 	}
 	return TRUE;
 }
 
-VOID CleanupAfterUpdate(int argc, LPWSTR* argv) {
+// 업데이트 결과 알림. 계속 실행하면 TRUE
+BOOL NotifyUpdateResult(DWORD dwResult) {
+	std::wstring title = LoadStr(IDS_APP_NAME);
+	UINT const uFlags = MB_SETFOREGROUND | MB_TOPMOST;
+	if (dwResult == ERROR_SUCCESS) {
+		WCHAR szVersion[32] = L"";
+		GetAppVersion(szVersion, ARRAYSIZE(szVersion));
+		return MessageBoxW(NULL, FormatStr(IDS_UPDATE_DONE, szVersion).c_str(), title.c_str(), MB_YESNO | MB_ICONINFORMATION | uFlags) == IDYES;
+	}
+	if (dwResult != ERROR_CANCELLED) { // UAC 창에서 취소했으면 알리지 않고 이전 버전 실행
+		MessageBoxW(NULL, FormatStr(IDS_UPDATE_FAIL_AFTER, dwResult).c_str(), title.c_str(), MB_OK | MB_ICONWARNING | uFlags);
+	}
+	return TRUE;
+}
+
+BOOL CleanupAfterUpdate(int argc, LPWSTR* argv) {
+	BOOL bRun = TRUE;
 	for (int i = 1; i + 1 < argc; ++i) {
 		if (lstrcmpiW(argv[i], UPDATE_ARG_AFTER) == 0) {
 			WaitForPid(wcstoul(argv[i + 1], NULL, 10), 30000);
+			DWORD dwResult = (i + 2 < argc) ? wcstoul(argv[i + 2], NULL, 10) : ERROR_SUCCESS;
+			bRun = NotifyUpdateResult(dwResult);
 			break;
 		}
 	}
@@ -840,4 +860,5 @@ VOID CleanupAfterUpdate(int argc, LPWSTR* argv) {
 		FindClose(hFind);
 	}
 	RemoveDirectoryW(dir.c_str());
+	return bRun;
 }

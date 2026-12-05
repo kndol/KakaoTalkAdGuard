@@ -7,7 +7,8 @@
 
 // 설치 버전 업데이트: 임시 폴더에 복사한 자신을 이 인수로 실행해 설치 파일 실행 → 설정 복원 → 다시 실행
 WCHAR const UPDATE_ARG_INSTALL[] = L"--install-update";
-// 업데이트 뒤 새 버전 실행: 이전 프로세스(PID)가 끝날 때까지 기다린 뒤 남은 파일 정리
+// 업데이트 뒤 실행: --after-update <이전 PID> <업데이트 결과 코드>
+// 이전 프로세스가 끝날 때까지 기다린 뒤 결과를 알리고 남은 파일 정리
 WCHAR const UPDATE_ARG_AFTER[] = L"--after-update";
 
 // 새 버전 확인 (작업 스레드에서 호출). 새 버전이 있으면 TRUE
@@ -17,4 +18,5 @@ BOOL IsUpdateInProgress();
 // --install-update 로 실행됐을 때의 처리. 해당 인수가 아니면 FALSE
 BOOL HandleUpdateCommand(int argc, LPWSTR* argv, DWORD* pExitCode);
 // 일반 실행 시: --after-update 처리와 지난 업데이트에서 남은 파일 정리
-VOID CleanupAfterUpdate(int argc, LPWSTR* argv);
+// 업데이트를 마친 뒤 사용자가 지금 실행하지 않겠다고 하면 FALSE (프로그램을 끝내야 함)
+BOOL CleanupAfterUpdate(int argc, LPWSTR* argv);
