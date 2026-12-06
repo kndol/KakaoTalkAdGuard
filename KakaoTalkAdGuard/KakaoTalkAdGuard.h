@@ -6,6 +6,7 @@
 UINT const      WM_NOTIFYCALLBACK = WM_APP + 1;
 UINT const      WM_RECHECK = WM_APP + 2;
 WCHAR const     REG_RUN[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+WCHAR const     STARTUP_ARG[] = L"--startup"; // 시스템 시작 시 자동 실행(REG_RUN)할 때 붙이는 인수
 WCHAR const     REG_CFG[] = L"SOFTWARE\\KakaoTalkAdGuard";
 WCHAR const		REG_HIDETRAYICON[] = L"HideTrayIcon";
 WCHAR const		REG_UPDATEBANNARADREG[] = L"UpdateBannerAdRegistry";

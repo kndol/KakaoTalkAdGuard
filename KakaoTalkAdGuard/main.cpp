@@ -27,6 +27,7 @@ BOOL            g_bShowUpdateBalloon = true;
 BOOL            g_bOpenUpdatePage = true;
 BOOL            g_bLinkKakaoTalk = false;    // 카카오톡과 함께 실행/종료
 BOOL            g_bLaunchedByKakao = false;  // 카카오톡 시작으로 실행됨 (--kakao)
+BOOL            g_bLaunchedAtStartup = false; // 시스템 시작 시 자동 실행됨 (--startup)
 NOTIFYICONDATA  g_stNID = {sizeof(g_stNID)};
 HWND            g_hSettingsDlg = NULL;
 
@@ -79,6 +80,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR 
 		}
 		for (int i = 1; i < argc; ++i) {
 			if (lstrcmpiW(argv[i], LINK_ARG_KAKAO) == 0) g_bLaunchedByKakao = TRUE;
+			if (lstrcmpiW(argv[i], STARTUP_ARG) == 0) g_bLaunchedAtStartup = TRUE;
 		}
 		LocalFree(argv);
 	}
@@ -282,7 +284,8 @@ BOOL SetStartup(BOOL bEnable) {
 		GetModuleFileName(NULL, szFileName, MAX_PATH);
 		lstrcatW(szFileNameFinal, szFileName);
 		lstrcatW(szFileNameFinal, L"\"");
-		lstrcatW(szFileNameFinal, L" --startup");
+		lstrcatW(szFileNameFinal, L" ");
+		lstrcatW(szFileNameFinal, STARTUP_ARG);
 		bResult = (RegSetValueExW(key, L"KakaoTalkAdGuard", 0, REG_SZ, (LPBYTE) szFileNameFinal, (lstrlenW(szFileNameFinal) + 1) * sizeof(WCHAR)) == ERROR_SUCCESS);
 	} else {
 		LSTATUS status = RegDeleteValueW(key, L"KakaoTalkAdGuard");
@@ -500,8 +503,9 @@ BOOL HideTrayIcon(HINSTANCE hInst, HWND hWnd, NOTIFYICONDATA nid) {
 BOOL CheckMultipleExecution(HINSTANCE hInst, HWND hWnd, WCHAR szWindowClass[MAX_LOADSTRING]) {
 	CreateMutex(NULL, TRUE, szWindowClass);
 	if (GetLastError() == ERROR_ALREADY_EXISTS) {
-		// 카카오톡 시작으로 실행된 경우에는 이미 실행 중이어도 알리지 않고 조용히 끝냄
-		if (!g_bLaunchedByKakao) {
+		// 카카오톡 시작이나 시스템 시작으로 자동 실행된 경우에는 이미 실행 중이어도 알리지 않고 조용히 끝냄
+		// (카카오톡 연동과 자동 실행을 함께 켜 두면 로그인할 때 둘이 거의 동시에 실행됨)
+		if (!g_bLaunchedByKakao && !g_bLaunchedAtStartup) {
 			WCHAR msgboxIsRunning[MAX_LOADSTRING];
 			WCHAR msgboxTitle[MAX_LOADSTRING];
 			LoadStringW(hInst, IDS_MSGBOX_ISRUNNING, msgboxIsRunning, MAX_LOADSTRING);
