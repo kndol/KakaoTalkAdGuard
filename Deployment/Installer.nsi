@@ -36,6 +36,8 @@ Var UserName
 Var Dialog
 Var RadioAllUsers
 Var RadioCurrentUser
+Var StartMenuFolder     ; 바로 가기를 만들 시작 메뉴 폴더 ($SMPROGRAMS 기준)
+Var OldStartMenuFolder  ; 기존 설치가 쓰던 시작 메뉴 폴더
 
 # Pages
 !define MUI_FINISHPAGE_RUN
@@ -45,6 +47,14 @@ Var RadioCurrentUser
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageIfElevated
 !insertmacro MUI_PAGE_WELCOME
 Page custom ModePageCreate ModePageLeave
+;시작 메뉴 폴더 선택. 모든 사용자용 설치의 관리자 권한 상승은 설치 폴더 페이지를 마칠 때 하므로 그 앞에 둠.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageIfElevated
+!define MUI_STARTMENUPAGE_DEFAULTFOLDER "${PRODUCT_FULLNAME}"
+!define MUI_STARTMENUPAGE_REGISTRY_ROOT SHCTX
+!define MUI_STARTMENUPAGE_REGISTRY_KEY "${PRODUCT_DIR_REGKEY}"
+!define MUI_STARTMENUPAGE_REGISTRY_VALUENAME "StartMenuFolder"
+!define MUI_STARTMENUPAGE_NODISABLE
+!insertmacro MUI_PAGE_STARTMENU Application $StartMenuFolder
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipPageIfElevated
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryPageLeave
 !insertmacro MUI_PAGE_DIRECTORY
@@ -111,6 +121,11 @@ Function .onInit
         ${GetOptions} $R0 "/removeold" $R1
         ${IfNot} ${Errors}
             StrCpy $RemoveOld 1
+        ${EndIf}
+        ClearErrors
+        ${GetOptions} $R0 "/smfolder=" $R1
+        ${IfNot} ${Errors}
+            StrCpy $StartMenuFolder $R1
         ${EndIf}
         ;$INSTDIR 은 /D 인수로 전달받음.
         Call ApplyInstallMode
@@ -281,6 +296,9 @@ Function DirectoryPageLeave
     ${If} ${Silent}
         StrCpy $R0 "$R0 /S"
     ${EndIf}
+    ${If} $StartMenuFolder != ""
+        StrCpy $R0 '$R0 /smfolder="$StartMenuFolder"'
+    ${EndIf}
 
     HideWindow
     ClearErrors
@@ -298,7 +316,7 @@ FunctionEnd
 Function LaunchApp
     ${If} $IsElevated == 1
         ;관리자 권한으로 실행되지 않도록 탐색기를 통해 바로 가기를 실행.
-        Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\${PRODUCT_FULLNAME}\${PRODUCT_FULLNAME}.lnk"'
+        Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\$StartMenuFolder\${PRODUCT_FULLNAME}.lnk"'
     ${Else}
         Exec '"$INSTDIR\${PRODUCT_NAME}.exe"'
     ${EndIf}
@@ -327,10 +345,38 @@ Function RemovePrevInstall
 removeDone:
 FunctionEnd
 
+;시작 메뉴의 바로 가기를 지움. 다른 프로그램과 같은 폴더를 골랐을 수 있으므로 우리 바로 가기만 지우고, 빈 폴더일 때만 폴더를 지움.
+!macro RemoveShortcuts FOLDER
+    ${If} "${FOLDER}" != ""
+        Delete "$SMPROGRAMS\${FOLDER}\${PRODUCT_FULLNAME}.lnk"
+        Delete "$SMPROGRAMS\${FOLDER}\트레이 아이콘 복원.lnk"
+        Delete "$SMPROGRAMS\${FOLDER}\설치 제거.lnk"
+        RMDir "$SMPROGRAMS\${FOLDER}"
+    ${EndIf}
+!macroend
+
 Section "Installer Section"
+    ;시작 메뉴 폴더: 고른 폴더 → 기존 설치가 쓰던 폴더 → 기본 폴더. 기존 설치 제거가 설정을 지우기 전에 읽어 둠.
+    ReadRegStr $OldStartMenuFolder SHCTX "${PRODUCT_DIR_REGKEY}" "StartMenuFolder"
+    ${If} $OldStartMenuFolder == ""
+    ${AndIf} $PrevMode != ""
+        StrCpy $OldStartMenuFolder "${PRODUCT_FULLNAME}" ;이전 버전은 이 폴더에 바로 가기를 만들었음
+    ${EndIf}
+    ${If} $StartMenuFolder == ""
+        StrCpy $StartMenuFolder $OldStartMenuFolder
+    ${EndIf}
+    ${If} $StartMenuFolder == ""
+        StrCpy $StartMenuFolder "${PRODUCT_FULLNAME}"
+    ${EndIf}
+
     ${If} $RemoveOld == 1
     ${AndIf} $PrevUninstExe != ""
         Call RemovePrevInstall
+    ${EndIf}
+
+    ;덮어써서 설치하면서 다른 폴더를 골랐으면 전에 만든 바로 가기를 지움
+    ${If} $OldStartMenuFolder != $StartMenuFolder
+        !insertmacro RemoveShortcuts $OldStartMenuFolder
     ${EndIf}
 
     SetOutPath $INSTDIR
@@ -344,14 +390,15 @@ Section "Installer Section"
     ${EndIf}
 
     ; File "RestoreTrayIcon.exe"
-    CreateDirectory "$SMPROGRAMS\${PRODUCT_FULLNAME}"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_FULLNAME}\${PRODUCT_FULLNAME}.lnk" "$INSTDIR\${PRODUCT_NAME}.exe"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_FULLNAME}\트레이 아이콘 복원.lnk" "$INSTDIR\${PRODUCT_NAME}.exe" "--restore_tray"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_FULLNAME}\설치 제거.lnk" "$INSTDIR\Uninstall.exe"
+    CreateDirectory "$SMPROGRAMS\$StartMenuFolder"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\${PRODUCT_FULLNAME}.lnk" "$INSTDIR\${PRODUCT_NAME}.exe"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\트레이 아이콘 복원.lnk" "$INSTDIR\${PRODUCT_NAME}.exe" "--restore_tray"
+    CreateShortcut "$SMPROGRAMS\$StartMenuFolder\설치 제거.lnk" "$INSTDIR\Uninstall.exe"
 
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     WriteRegStr SHCTX "${PRODUCT_DIR_REGKEY}" "InstallPath" "$INSTDIR"
     WriteRegStr SHCTX "${PRODUCT_DIR_REGKEY}" "InstallMode" "$InstallMode"
+    WriteRegStr SHCTX "${PRODUCT_DIR_REGKEY}" "StartMenuFolder" "$StartMenuFolder"
     WriteRegStr SHCTX "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_FULLNAME}"
     WriteRegStr SHCTX "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$\"$INSTDIR\${PRODUCT_NAME}.exe$\""
     WriteRegStr SHCTX "${PRODUCT_UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
@@ -492,12 +539,17 @@ Section Uninstall
     ${EndIf}
 
     Delete "$INSTDIR\Uninstall.exe"
-    RMDir /r "$SMPROGRAMS\${PRODUCT_FULLNAME}"
+    ReadRegStr $R0 SHCTX "${PRODUCT_DIR_REGKEY}" "StartMenuFolder"
+    ${If} $R0 == ""
+        StrCpy $R0 "${PRODUCT_FULLNAME}" ;시작 메뉴 폴더를 기록하지 않던 이전 버전
+    ${EndIf}
+    !insertmacro RemoveShortcuts $R0
     RMDir /r "$INSTDIR"
     DeleteRegKey SHCTX "${PRODUCT_UNINST_KEY}"
     ;현재 사용자용 설치면 이 키(HKCU)에 프로그램 설정도 함께 있으므로 설치 정보만 지우고, 빈 키일 때만 키를 지움.
     DeleteRegValue SHCTX "${PRODUCT_DIR_REGKEY}" "InstallPath"
     DeleteRegValue SHCTX "${PRODUCT_DIR_REGKEY}" "InstallMode"
+    DeleteRegValue SHCTX "${PRODUCT_DIR_REGKEY}" "StartMenuFolder"
     DeleteRegKey /ifempty SHCTX "${PRODUCT_DIR_REGKEY}"
     ;프로그램 설정은 물어보고 지움. 조용히 제거(업데이트·재설치)할 때는 남겨 둠.
     MessageBox MB_YESNO|MB_ICONQUESTION "${PRODUCT_FULLNAME}의 설정도 지울까요?$\n$\n[예] 설정을 모두 지웁니다.$\n[아니오] 다시 설치할 때 그대로 쓸 수 있도록 설정을 남겨 둡니다." /SD IDNO IDNO keepSettings
