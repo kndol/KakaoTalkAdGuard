@@ -487,59 +487,71 @@ struct UpdateInfo {
 	BOOL bBusy = FALSE;
 };
 
-// 현재보다 새 릴리스를 모아 업데이트 내역을 만들고, 가장 새 릴리스에서 받을 파일을 고름
+// 릴리스에서 이 설치 형태(kind)에 맞는 파일을 찾음. 파일과 SHA-256 값이 모두 있어야 TRUE
+BOOL FindReleaseAsset(const Json& release, InstallKind kind, UpdateInfo& info) {
+	const Json* assets = release.Get(L"assets");
+	if (!assets || assets->type != Json::Array) return FALSE;
+	for (auto& a : assets->arr) {
+		std::wstring name = a.GetStr(L"name");
+		bool match;
+		if (kind == INSTALL_PORTABLE) {
+			match = lstrcmpiW(name.c_str(), PORTABLE_ASSET) == 0;
+		} else {
+			const WCHAR suffix[] = L".Setup.exe";
+			size_t n = ARRAYSIZE(suffix) - 1;
+			match = name.size() > n && lstrcmpiW(name.c_str() + name.size() - n, suffix) == 0;
+		}
+		if (!match) continue;
+		std::wstring url = a.GetStr(L"browser_download_url");
+		std::wstring digest = a.GetStr(L"digest"); // "sha256:..." (GitHub가 올린 파일마다 계산해 둔 값)
+		std::wstring sha256 = digest.compare(0, 7, L"sha256:") == 0 ? digest.substr(7) : L"";
+		if (url.empty() || sha256.size() != 64) continue; // 아직 올리는 중이거나 확인할 수 없는 파일
+		const Json* size = a.Get(L"size");
+		info.assetName = name;
+		info.assetUrl = url;
+		info.assetSha256 = sha256;
+		info.assetSize = (size && size->type == Json::Number) ? (ULONGLONG) size->num : 0;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+// 현재보다 새 릴리스 중 이 설치 형태에 맞는 파일이 올라온 가장 새 릴리스를 고르고,
+// 현재 버전 다음부터 그 릴리스까지의 업데이트 내역을 만듦
+// 파일이 아직 안 올라온 릴리스는 업데이트 준비가 안 된 것으로 보고 건너뜀. 고를 릴리스가 없으면 FALSE
 BOOL BuildUpdateInfo(const Json& releases, UpdateInfo& info) {
 	if (releases.type != Json::Array) return FALSE;
-	const Json* newest = nullptr;
 	std::vector<const Json*> newer;
 	for (auto& r : releases.arr) {
 		if (r.type != Json::Object || r.GetBool(L"draft") || r.GetBool(L"prerelease")) continue;
 		std::wstring tag = r.GetStr(L"tag_name");
 		if (ParseVersion(tag).empty() || CompareVersion(tag, info.current) <= 0) continue;
 		newer.push_back(&r);
-		if (!newest || CompareVersion(tag, newest->GetStr(L"tag_name")) > 0) newest = &r;
 	}
-	if (!newest) return FALSE;
 
 	// 새 버전부터 차례로
 	for (size_t i = 1; i < newer.size(); ++i) {
 		for (size_t j = i; j > 0 && CompareVersion(newer[j]->GetStr(L"tag_name"), newer[j - 1]->GetStr(L"tag_name")) > 0; --j)
 			std::swap(newer[j], newer[j - 1]);
 	}
-	for (const Json* r : newer) {
+
+	info.kind = DetectInstallKind();
+	size_t first = 0;
+	while (first < newer.size() && !FindReleaseAsset(*newer[first], info.kind, info)) ++first;
+	if (first == newer.size()) return FALSE;
+	const Json* target = newer[first];
+
+	for (size_t i = first; i < newer.size(); ++i) {
+		const Json* r = newer[i];
 		std::wstring date = r->GetStr(L"published_at").substr(0, 10);
 		info.notes += L"\x25A0 " + r->GetStr(L"tag_name") + (date.empty() ? L"" : L"  (" + date + L")") + L"\r\n";
 		std::wstring body = MarkdownToText(r->GetStr(L"body"));
 		info.notes += (body.empty() ? LoadStr(IDS_UPDATE_NO_NOTES) : body) + L"\r\n\r\n";
 	}
 
-	info.latest = newest->GetStr(L"tag_name");
-	info.pageUrl = newest->GetStr(L"html_url");
+	info.latest = target->GetStr(L"tag_name");
+	info.pageUrl = target->GetStr(L"html_url");
 	if (info.pageUrl.compare(0, 19, L"https://github.com/") != 0) info.pageUrl = RELEASES_PAGE;
-
-	info.kind = DetectInstallKind();
-	const Json* assets = newest->Get(L"assets");
-	if (assets && assets->type == Json::Array) {
-		for (auto& a : assets->arr) {
-			std::wstring name = a.GetStr(L"name");
-			bool match;
-			if (info.kind == INSTALL_PORTABLE) {
-				match = lstrcmpiW(name.c_str(), PORTABLE_ASSET) == 0;
-			} else {
-				const WCHAR suffix[] = L".Setup.exe";
-				size_t n = ARRAYSIZE(suffix) - 1;
-				match = name.size() > n && lstrcmpiW(name.c_str() + name.size() - n, suffix) == 0;
-			}
-			if (!match) continue;
-			std::wstring digest = a.GetStr(L"digest"); // "sha256:..." (GitHub가 올린 파일마다 계산해 둔 값)
-			const Json* size = a.Get(L"size");
-			info.assetName = name;
-			info.assetUrl = a.GetStr(L"browser_download_url");
-			info.assetSha256 = digest.compare(0, 7, L"sha256:") == 0 ? digest.substr(7) : L"";
-			info.assetSize = (size && size->type == Json::Number) ? (ULONGLONG) size->num : 0;
-			break;
-		}
-	}
 	return TRUE;
 }
 
