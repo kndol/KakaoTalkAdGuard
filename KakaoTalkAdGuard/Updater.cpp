@@ -15,7 +15,9 @@ extern HINSTANCE g_hInst;
 extern HWND      g_hWnd;
 extern BOOL      g_bShowUpdateBalloon;
 extern BOOL      g_bOpenUpdatePage;
-BOOL             ShowNewUpdateBalloon(LPCWSTR title, LPCWSTR msg);
+extern BOOL      g_bNoticeAutoClose;
+extern UINT      g_iNoticeCloseSec;
+extern UINT      g_iNoticeOpacity;
 
 namespace {
 
@@ -485,6 +487,7 @@ struct UpdateInfo {
 	std::wstring downloadPath;
 	HWND hDlg = NULL;
 	BOOL bBusy = FALSE;
+	BOOL bAutoStart = FALSE; // 창을 열자마자 받기 시작 (알림 창의 [자동 업데이트하기])
 };
 
 // 릴리스에서 이 설치 형태(kind)에 맞는 파일을 찾음. 파일과 SHA-256 값이 모두 있어야 TRUE
@@ -649,6 +652,7 @@ INT_PTR CALLBACK UpdateDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 		SetWindowPos(hDlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 		SetForegroundWindow(hDlg);
 		SetFocus(GetDlgItem(hDlg, info->assetUrl.empty() ? IDC_UPDATE_OPENPAGE : IDOK));
+		if (info->bAutoStart && !info->assetUrl.empty()) PostMessage(hDlg, WM_COMMAND, IDOK, 0); // 바로 받기 시작
 		return FALSE; // 포커스를 직접 정함
 	}
 	case WM_UPDATE_PROGRESS:
@@ -661,6 +665,13 @@ INT_PTR CALLBACK UpdateDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 		return TRUE;
 	case WM_UPDATE_DONE:
 		if (wParam == DOWNLOAD_OK) {
+#ifdef _DEBUG
+			// 디버그 빌드는 받기와 확인까지만 시험하고 실행 파일을 바꾸지 않음
+			DeleteFileW(info->downloadPath.c_str());
+			SetStatus(hDlg, LoadStr(IDS_UPDATE_DEBUG_SKIP));
+			SetBusy(*info, FALSE);
+			return TRUE;
+#else
 			DWORD err = StartInstall(*info);
 			if (err == ERROR_SUCCESS) {
 				SetStatus(hDlg, LoadStr(IDS_UPDATE_INSTALLING));
@@ -670,6 +681,7 @@ INT_PTR CALLBACK UpdateDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 			}
 			DeleteFileW(info->downloadPath.c_str());
 			SetStatus(hDlg, FormatStr(IDS_UPDATE_FAIL_INSTALL, err));
+#endif
 		} else if (wParam == DOWNLOAD_BAD_HASH) {
 			SetStatus(hDlg, LoadStr(IDS_UPDATE_FAIL_HASH));
 		} else {
@@ -713,6 +725,183 @@ INT_PTR CALLBACK UpdateDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 	}
 	return FALSE;
 }
+
+// 새 버전 알림 창: 화면 오른쪽 아래(작업 표시줄 위)에 띄움
+// bButtons가 FALSE면(자동 업데이트를 켜서 업데이트 창이 따로 뜨는 경우) 버튼 없이 알림만 보여 줌
+struct NoticeParam {
+	UpdateInfo* info;
+	BOOL bButtons;
+};
+UINT const NOTICE_TIMER_CLOSE = 1;
+
+INT_PTR CALLBACK NoticeDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
+	switch (message) {
+	case WM_INITDIALOG:
+	{
+		NoticeParam* param = (NoticeParam*) lParam;
+		HICON hIcon = LoadIcon(g_hInst, MAKEINTRESOURCE(IDI_LOGO));
+		SendMessage(hDlg, WM_SETICON, ICON_SMALL, (LPARAM) hIcon);
+		SetDlgItemTextW(hDlg, IDC_NOTICE_TEXT, FormatStr(IDS_UPDATE_NOTICE, param->info->current.c_str(), param->info->latest.c_str()).c_str());
+
+		RECT rc;
+		GetWindowRect(hDlg, &rc);
+		int width = rc.right - rc.left, height = rc.bottom - rc.top;
+		if (!param->bButtons) {
+			// 버튼 줄을 숨기고 그만큼 창 높이를 줄임
+			const int buttons[] = {IDC_NOTICE_UPDATE, IDC_NOTICE_PAGE, IDCANCEL};
+			for (int id : buttons) ShowWindow(GetDlgItem(hDlg, id), SW_HIDE);
+			RECT text, client, margin = {0, 0, 0, 7};
+			GetWindowRect(GetDlgItem(hDlg, IDC_NOTICE_TEXT), &text);
+			MapWindowPoints(NULL, hDlg, (LPPOINT) &text, 2);
+			GetClientRect(hDlg, &client);
+			MapDialogRect(hDlg, &margin);
+			height -= client.bottom - (text.bottom + margin.bottom);
+		}
+		if (g_iNoticeOpacity < NOTICEOPACITY_MAX) {
+			SetWindowLongPtr(hDlg, GWL_EXSTYLE, GetWindowLongPtr(hDlg, GWL_EXSTYLE) | WS_EX_LAYERED);
+			SetLayeredWindowAttributes(hDlg, 0, (BYTE) (g_iNoticeOpacity * 255 / 100), LWA_ALPHA);
+		}
+		RECT work;
+		SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+		int gap = GetSystemMetrics(SM_CXSIZEFRAME) * 2;
+		// 버튼이 없으면 업데이트 창이 포커스를 갖도록 활성화하지 않음
+		SetWindowPos(hDlg, HWND_TOPMOST, work.right - width - gap, work.bottom - height - gap, width, height,
+			param->bButtons ? 0 : SWP_NOACTIVATE);
+		if (param->bButtons) SetForegroundWindow(hDlg);
+		if (g_bNoticeAutoClose) SetTimer(hDlg, NOTICE_TIMER_CLOSE, g_iNoticeCloseSec * 1000, NULL);
+		return param->bButtons; // 버튼이 없으면 포커스를 주지 않음
+	}
+	case WM_TIMER:
+		if (wParam == NOTICE_TIMER_CLOSE) {
+			KillTimer(hDlg, NOTICE_TIMER_CLOSE);
+			EndDialog(hDlg, IDCANCEL);
+			return TRUE;
+		}
+		break;
+	case WM_COMMAND:
+		switch (LOWORD(wParam)) {
+		case IDC_NOTICE_UPDATE:
+		case IDC_NOTICE_PAGE:
+		case IDCANCEL:
+			EndDialog(hDlg, LOWORD(wParam));
+			return TRUE;
+		}
+		break;
+	}
+	return FALSE;
+}
+
+// 새 버전 정보 가져오기. ERROR_SUCCESS면 새 버전 있음, ERROR_NO_MORE_ITEMS면 새 버전 없음, 그 밖은 오류
+// szCurrent가 NULL이면 실행 파일의 버전을 현재 버전으로 씀
+DWORD FetchUpdateInfo(UpdateInfo& info, LPCWSTR szCurrent) {
+	WCHAR szVersion[32];
+	if (!szCurrent) {
+		if (!GetAppVersion(szVersion, ARRAYSIZE(szVersion))) return ERROR_RESOURCE_NOT_FOUND;
+		szCurrent = szVersion;
+	}
+	info.current = szCurrent;
+	if (ParseVersion(info.current).empty()) return ERROR_INVALID_DATA;
+
+	std::string body;
+	DWORD err = HttpGet(RELEASES_API, &body, NULL, 0, NULL);
+	if (err != ERROR_SUCCESS) return err;
+	Json releases;
+	JsonParser parser(Utf8ToWide(body));
+	if (!parser.Parse(releases)) return ERROR_INVALID_DATA;
+	return BuildUpdateInfo(releases, info) ? ERROR_SUCCESS : ERROR_NO_MORE_ITEMS;
+}
+
+// 알림 창(bNotice) 또는 업데이트 내역 창을 띄움. 다른 업데이트 창이 떠 있으면 아무것도 안 함
+VOID ShowUpdateUI(UpdateInfo& info, BOOL bNotice) {
+	if (InterlockedCompareExchange(&s_lUpdateInProgress, 1, 0) != 0) return;
+	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
+	InitCommonControlsEx(&icc);
+	BOOL bDialog = !bNotice;
+	if (bNotice) {
+		NoticeParam param = {&info, TRUE};
+		INT_PTR choice = DialogBoxParamW(g_hInst, MAKEINTRESOURCE(IDD_UPDATE_NOTICE), NULL, NoticeDlgProc, (LPARAM) &param);
+		if (choice == IDC_NOTICE_UPDATE) {
+			bDialog = TRUE;
+			info.bAutoStart = TRUE;
+		} else if (choice == IDC_NOTICE_PAGE) {
+			ShellExecuteW(NULL, L"open", info.pageUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
+		}
+	}
+	if (bDialog) {
+		// 작업 스레드에서 띄우는 창이라 주 창을 소유자로 두지 않음 (맨 위에 표시)
+		DialogBoxParamW(g_hInst, MAKEINTRESOURCE(IDD_UPDATE), NULL, UpdateDlgProc, (LPARAM) &info);
+	}
+	InterlockedExchange(&s_lUpdateInProgress, 0);
+}
+
+// 버튼 없는 알림 창을 따로 띄움 (업데이트 창과 함께 보이도록 별도 스레드)
+DWORD WINAPI InfoNoticeThread(LPVOID lpParam) {
+	UpdateInfo* info = (UpdateInfo*) lpParam;
+	NoticeParam param = {info, FALSE};
+	DialogBoxParamW(g_hInst, MAKEINTRESOURCE(IDD_UPDATE_NOTICE), NULL, NoticeDlgProc, (LPARAM) &param);
+	delete info;
+	return 0;
+}
+
+VOID ShowInfoNotice(const UpdateInfo& info) {
+	UpdateInfo* copy = new UpdateInfo(info);
+	HANDLE hThread = CreateThread(NULL, 0, InfoNoticeThread, copy, 0, NULL);
+	if (hThread) {
+		CloseHandle(hThread);
+	} else {
+		delete copy;
+	}
+}
+
+// 새 버전이 있을 때: 알림 창(bNotice)과 자동 업데이트(bAutoUpdate) 설정에 따라 창을 띄움
+// - 자동 업데이트를 켰으면 업데이트 창 (알림 창도 켰으면 버튼 없는 알림 창도 함께)
+// - 알림 창만 켰으면 [자동 업데이트하기] [업데이트 페이지 방문] 버튼이 있는 알림 창
+VOID PresentUpdate(UpdateInfo& info, BOOL bNotice, BOOL bAutoUpdate) {
+	if (bAutoUpdate) {
+		if (bNotice) ShowInfoNotice(info);
+		ShowUpdateUI(info, FALSE);
+	} else if (bNotice) {
+		ShowUpdateUI(info, TRUE);
+	}
+}
+
+VOID ShowMessage(const std::wstring& text, UINT uIcon) {
+	MessageBoxW(NULL, text.c_str(), LoadStr(IDS_APP_NAME).c_str(), MB_OK | uIcon | MB_SETFOREGROUND | MB_TOPMOST);
+}
+
+// 사용자가 직접 확인한 결과 알림 ([업데이트 확인] 버튼, 디버그 시험)
+// bNoticeTest: 시작 시 확인과 같은 방식(지금 자동 업데이트 설정에 따른 알림 창)으로 보여 줌
+VOID ReportCheckResult(DWORD err, UpdateInfo& info, BOOL bNoticeTest) {
+	if (err == ERROR_SUCCESS) {
+		if (bNoticeTest) {
+			PresentUpdate(info, TRUE, g_bOpenUpdatePage);
+		} else {
+			ShowUpdateUI(info, FALSE);
+		}
+	} else if (err == ERROR_NO_MORE_ITEMS) {
+		ShowMessage(FormatStr(IDS_UPDATE_LATEST, info.current.c_str()), MB_ICONINFORMATION);
+	} else {
+		ShowMessage(FormatStr(IDS_UPDATE_CHECK_FAILED, err), MB_ICONWARNING);
+	}
+}
+
+DWORD WINAPI ManualCheckThread(LPVOID lpParam) {
+	HWND hNotify = (HWND) lpParam;
+	UpdateInfo info;
+	DWORD err = FetchUpdateInfo(info, NULL);
+	if (hNotify) PostMessage(hNotify, WM_UPDATE_CHECK_DONE, 0, 0); // 확인은 끝났으니 버튼을 다시 쓸 수 있게
+	ReportCheckResult(err, info, FALSE);
+	return 0;
+}
+
+#ifdef _DEBUG
+DWORD WINAPI TestUpdateThread(LPVOID lpParam) {
+	UpdateInfo info;
+	DWORD err = FetchUpdateInfo(info, L"0.0.0.0"); // 모든 릴리스를 새 버전으로 봄
+	ReportCheckResult(err, info, lpParam != NULL);
+	return 0;
+}
+#endif
 
 // ---- 설정 백업 (설치 파일이 기존 설치를 지울 때 HKCU 설정과 자동 실행 항목도 지움) ----
 
@@ -761,33 +950,28 @@ BOOL IsUpdateInProgress() {
 }
 
 BOOL CheckForUpdate(HWND hWnd) {
-	std::string body;
-	if (HttpGet(RELEASES_API, &body, NULL, 0, NULL) != ERROR_SUCCESS) return FALSE;
-	Json releases;
-	JsonParser parser(Utf8ToWide(body));
-	if (!parser.Parse(releases)) return FALSE;
-
 	UpdateInfo info;
-	WCHAR szVersion[32];
-	if (!GetAppVersion(szVersion, ARRAYSIZE(szVersion))) return FALSE;
-	info.current = szVersion;
-	if (ParseVersion(info.current).empty() || !BuildUpdateInfo(releases, info)) return FALSE;
+	if (FetchUpdateInfo(info, NULL) != ERROR_SUCCESS) return FALSE;
 
-	if (g_bShowUpdateBalloon) {
-		std::wstring balloon = LoadStr(IDS_NEWUPDATE_CONTENT) + L"\r\n\r\n"
-			+ LoadStr(IDS_CUR_VERSION) + info.current + L"\r\n"
-			+ LoadStr(IDS_NEW_VERSION) + info.latest;
-		ShowNewUpdateBalloon(L"", balloon.c_str());
-	}
-	if (g_bOpenUpdatePage && InterlockedCompareExchange(&s_lUpdateInProgress, 1, 0) == 0) {
-		INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
-		InitCommonControlsEx(&icc);
-		// 이 스레드에서 띄우는 창이라 주 창을 소유자로 두지 않음 (맨 위에 표시)
-		DialogBoxParamW(g_hInst, MAKEINTRESOURCE(IDD_UPDATE), NULL, UpdateDlgProc, (LPARAM) &info);
-		InterlockedExchange(&s_lUpdateInProgress, 0);
-	}
+	PresentUpdate(info, g_bShowUpdateBalloon, g_bOpenUpdatePage);
 	return TRUE;
 }
+
+VOID CheckForUpdateManually(HWND hNotify) {
+	HANDLE hThread = CreateThread(NULL, 0, ManualCheckThread, hNotify, 0, NULL);
+	if (hThread) {
+		CloseHandle(hThread);
+	} else if (hNotify) {
+		PostMessage(hNotify, WM_UPDATE_CHECK_DONE, 0, 0);
+	}
+}
+
+#ifdef _DEBUG
+VOID TestUpdateUI(BOOL bNotice) {
+	HANDLE hThread = CreateThread(NULL, 0, TestUpdateThread, bNotice ? (LPVOID) 1 : NULL, 0, NULL);
+	if (hThread) CloseHandle(hThread);
+}
+#endif
 
 BOOL HandleUpdateCommand(int argc, LPWSTR* argv, DWORD* pExitCode) {
 	// --install-update <이전 PID> <모든 사용자용 1/0> "<설치 파일>" "<다시 실행할 파일>"

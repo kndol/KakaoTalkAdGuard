@@ -19,15 +19,23 @@ HWND            g_hWnd = NULL;
 LPWSTR          g_szCmdLine = 0;
 WCHAR           g_szTitle[MAX_LOADSTRING];
 WCHAR           g_szWindowClass[MAX_LOADSTRING];
-UINT            g_iUpdateRate = 100;
+UINT            g_iCheckInterval = 100;
 BOOL            g_bAutoStartup = false;
 BOOL            g_bHideTrayIcon = false;
 BOOL            g_bUpdateBannerAdRegistry = false;
 BOOL            g_bShowUpdateBalloon = true;
 BOOL            g_bOpenUpdatePage = true;
+BOOL            g_bNoticeAutoClose = false;                // 새 버전 알림 창 자동으로 닫기
+UINT            g_iNoticeCloseSec = NOTICECLOSE_DEFAULT;   // 초
+UINT            g_iNoticeOpacity = NOTICEOPACITY_MAX;      // %
 BOOL            g_bLinkKakaoTalk = false;    // 카카오톡과 함께 실행/종료
 BOOL            g_bLaunchedByKakao = false;  // 카카오톡 시작으로 실행됨 (--kakao)
 BOOL            g_bLaunchedAtStartup = false; // 시스템 시작 시 자동 실행됨 (--startup)
+#ifdef _DEBUG
+// 디버그 빌드 전용 트레이 메뉴 (리소스 편집기가 쓰는 번호와 겹치지 않게 큰 값 사용)
+UINT const      IDM_DEBUG_TEST_NOTICE = 39001;
+UINT const      IDM_DEBUG_TEST_UPDATE = 39002;
+#endif
 NOTIFYICONDATA  g_stNID = {sizeof(g_stNID)};
 HWND            g_hSettingsDlg = NULL;
 
@@ -156,7 +164,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
 		bClose = CheckMultipleExecution(g_hInst, hWnd, g_szWindowClass);
 		CheckStartup(g_hInst, hWnd); // 저장된 광고 검사 주기를 읽은 뒤 타이머 시작
-		hTimer = (HANDLE) SetTimer(hWnd, 1, g_iUpdateRate, (TIMERPROC) TimerProc);
+		hTimer = (HANDLE) SetTimer(hWnd, 1, g_iCheckInterval, (TIMERPROC) TimerProc);
 		if (!bClose && !bRestoretray) {
 			s_hKakaoWatchWnd = hWnd; // 이후 작업 스케줄러 상태에 맞춰 연동 설정이 바뀌면 감시도 함께 켜고 끔
 			if (g_bLinkKakaoTalk) {
@@ -203,6 +211,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 		case IDM_EXIT:
 			DestroyWindow(hWnd);
 			break;
+#ifdef _DEBUG
+		case IDM_DEBUG_TEST_NOTICE:
+			TestUpdateUI(TRUE);
+			break;
+		case IDM_DEBUG_TEST_UPDATE:
+			TestUpdateUI(FALSE);
+			break;
+#endif
 		default:
 			return DefWindowProc(hWnd, message, wParam, lParam);
 		}
@@ -252,13 +268,41 @@ BOOL CheckStartup(HINSTANCE hInst, HWND hWnd) {
 	g_bUpdateBannerAdRegistry = (RegQueryValueExW(key, REG_UPDATEBANNARADREG, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue != 0);
 
 	// 광고 검사 주기(ms): 값이 없거나 범위를 벗어나면 현재 값 유지
-	dwValue = g_iUpdateRate;
-	if (RegQueryValueExW(key, REG_UPDATERATE, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue >= UPDATERATE_MIN && dwValue <= UPDATERATE_MAX)
-		g_iUpdateRate = dwValue;
+	dwValue = g_iCheckInterval;
+	dwDataSize = sizeof(DWORD);
+	LSTATUS status = RegQueryValueExW(key, REG_CHECKINTERVAL, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize);
+	if (status == ERROR_SUCCESS && dwValue >= CHECKINTERVAL_MIN && dwValue <= CHECKINTERVAL_MAX) {
+		g_iCheckInterval = dwValue;
+	} else if (status == ERROR_FILE_NOT_FOUND) {
+		// 1.1.0.1까지는 UpdateRate라는 이름으로 저장했으므로 한 번 옮겨 둠
+		dwDataSize = sizeof(DWORD);
+		if (RegQueryValueExW(key, REG_CHECKINTERVAL_OLD, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS
+			&& dwType == REG_DWORD && dwValue >= CHECKINTERVAL_MIN && dwValue <= CHECKINTERVAL_MAX) {
+			g_iCheckInterval = dwValue;
+			HKEY hWrite;
+			if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_CFG, 0, KEY_SET_VALUE, &hWrite) == ERROR_SUCCESS) {
+				if (RegSetValueExW(hWrite, REG_CHECKINTERVAL, 0, REG_DWORD, (const BYTE*) &dwValue, sizeof(DWORD)) == ERROR_SUCCESS)
+					RegDeleteValueW(hWrite, REG_CHECKINTERVAL_OLD);
+				RegCloseKey(hWrite);
+			}
+		}
+	}
 
 	dwValue = 0;
 	dwDataSize = sizeof(DWORD);
 	g_bLinkKakaoTalk = (RegQueryValueExW(key, REG_LINKKAKAOTALK, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue != 0);
+
+	// 새 버전 알림 창: 자동으로 닫기, 닫을 시간(초), 불투명도(%). 값이 없거나 범위를 벗어나면 현재 값 유지
+	dwValue = 0;
+	dwDataSize = sizeof(DWORD);
+	if (RegQueryValueExW(key, REG_NOTICEAUTOCLOSE, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS)
+		g_bNoticeAutoClose = (dwValue != 0);
+	dwDataSize = sizeof(DWORD);
+	if (RegQueryValueExW(key, REG_NOTICECLOSESEC, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue >= NOTICECLOSE_MIN && dwValue <= NOTICECLOSE_MAX)
+		g_iNoticeCloseSec = dwValue;
+	dwDataSize = sizeof(DWORD);
+	if (RegQueryValueExW(key, REG_NOTICEOPACITY, 0, &dwType, (LPBYTE)&dwValue, &dwDataSize) == ERROR_SUCCESS && dwValue >= NOTICEOPACITY_MIN && dwValue <= NOTICEOPACITY_MAX)
+		g_iNoticeOpacity = dwValue;
 
 	RegCloseKey(key);
 
@@ -318,7 +362,7 @@ VOID ShowSettingsDialog(HWND hWnd) {
 		SetForegroundWindow(g_hSettingsDlg);
 		return;
 	}
-	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS};
+	INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS | ICC_BAR_CLASSES};
 	InitCommonControlsEx(&icc);
 	DialogBoxW(g_hInst, MAKEINTRESOURCE(IDD_SETTINGS), hWnd, SettingsDlgProc);
 }
@@ -412,11 +456,24 @@ static VOID ApplySettings(HWND hDlg) {
 	if (bOpenUpdatePage != g_bOpenUpdatePage && WriteConfigBool(REG_OPENUPDATEPAGE, bOpenUpdatePage)) {
 		g_bOpenUpdatePage = bOpenUpdatePage;
 	}
+	// 새 버전 알림 창: 닫을 시간의 범위 검사는 IDOK 처리에서 이미 끝난 상태
+	BOOL bNoticeAutoClose = (IsDlgButtonChecked(hDlg, IDC_CHK_NOTICEAUTOCLOSE) == BST_CHECKED);
+	if (bNoticeAutoClose != g_bNoticeAutoClose && WriteConfigBool(REG_NOTICEAUTOCLOSE, bNoticeAutoClose)) {
+		g_bNoticeAutoClose = bNoticeAutoClose;
+	}
+	UINT iNoticeCloseSec = GetDlgItemInt(hDlg, IDC_EDIT_NOTICECLOSE, NULL, FALSE);
+	if (iNoticeCloseSec != g_iNoticeCloseSec && WriteConfigDword(REG_NOTICECLOSESEC, iNoticeCloseSec)) {
+		g_iNoticeCloseSec = iNoticeCloseSec;
+	}
+	UINT iNoticeOpacity = (UINT) SendDlgItemMessage(hDlg, IDC_SLIDER_NOTICEOPACITY, TBM_GETPOS, 0, 0);
+	if (iNoticeOpacity != g_iNoticeOpacity && WriteConfigDword(REG_NOTICEOPACITY, iNoticeOpacity)) {
+		g_iNoticeOpacity = iNoticeOpacity;
+	}
 	// 광고 검사 주기: 범위 검사는 IDOK 처리에서 이미 끝난 상태
-	UINT iUpdateRate = GetDlgItemInt(hDlg, IDC_EDIT_UPDATERATE, NULL, FALSE);
-	if (iUpdateRate != g_iUpdateRate && WriteConfigDword(REG_UPDATERATE, iUpdateRate)) {
-		g_iUpdateRate = iUpdateRate;
-		SetTimer(g_hWnd, 1, g_iUpdateRate, (TIMERPROC) TimerProc); // 같은 ID로 다시 걸면 주기만 바뀜
+	UINT iCheckInterval = GetDlgItemInt(hDlg, IDC_EDIT_CHECKINTERVAL, NULL, FALSE);
+	if (iCheckInterval != g_iCheckInterval && WriteConfigDword(REG_CHECKINTERVAL, iCheckInterval)) {
+		g_iCheckInterval = iCheckInterval;
+		SetTimer(g_hWnd, 1, g_iCheckInterval, (TIMERPROC) TimerProc); // 같은 ID로 다시 걸면 주기만 바뀜
 	}
 	BOOL bLinkKakaoTalk = (IsDlgButtonChecked(hDlg, IDC_CHK_LINKKAKAOTALK) == BST_CHECKED);
 	if (bLinkKakaoTalk != g_bLinkKakaoTalk) {
@@ -428,8 +485,35 @@ static VOID ApplySettings(HWND hDlg) {
 	}
 }
 
+// 업데이트 설정 컨트롤 상태 맞추기
+// - 시작 시 업데이트 확인을 모두 끄면 [업데이트 확인] 버튼으로 직접 확인할 수 있게 함
+// - 알림 창 설정은 알림 창을 켰을 때만, 닫을 시간은 자동으로 닫기를 켰을 때만 바꿀 수 있음
+static VOID UpdateCheckButtonVisibility(HWND hDlg) {
+	BOOL bNotice = IsDlgButtonChecked(hDlg, IDC_CHK_SHOWUPDATEBALLOON) == BST_CHECKED;
+	BOOL bOff = !bNotice && IsDlgButtonChecked(hDlg, IDC_CHK_OPENNEWVERSIONPAGE) != BST_CHECKED;
+	ShowWindow(GetDlgItem(hDlg, IDC_BTN_CHECKUPDATE), bOff ? SW_SHOW : SW_HIDE);
+
+	BOOL bAutoClose = bNotice && IsDlgButtonChecked(hDlg, IDC_CHK_NOTICEAUTOCLOSE) == BST_CHECKED;
+	EnableWindow(GetDlgItem(hDlg, IDC_CHK_NOTICEAUTOCLOSE), bNotice);
+	EnableWindow(GetDlgItem(hDlg, IDC_EDIT_NOTICECLOSE), bAutoClose);
+	EnableWindow(GetDlgItem(hDlg, IDC_SPIN_NOTICECLOSE), bAutoClose);
+	EnableWindow(GetDlgItem(hDlg, IDC_SLIDER_NOTICEOPACITY), bNotice);
+}
+
+static VOID ShowNoticeOpacity(HWND hDlg) {
+	WCHAR szText[16];
+	swprintf_s(szText, L"%u%%", (UINT) SendDlgItemMessage(hDlg, IDC_SLIDER_NOTICEOPACITY, TBM_GETPOS, 0, 0));
+	SetDlgItemTextW(hDlg, IDC_STATIC_NOTICEOPACITY, szText);
+}
+
 INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
 	switch (message) {
+	case WM_UPDATE_CHECK_DONE:
+		EnableWindow(GetDlgItem(hDlg, IDC_BTN_CHECKUPDATE), TRUE);
+		return TRUE;
+	case WM_HSCROLL:
+		if ((HWND) lParam == GetDlgItem(hDlg, IDC_SLIDER_NOTICEOPACITY)) ShowNoticeOpacity(hDlg);
+		return TRUE;
 	case WM_INITDIALOG:
 	{
 		g_hSettingsDlg = hDlg;
@@ -444,13 +528,22 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM 
 		CheckDlgButton(hDlg, IDC_CHK_UPDATEBANNERADREGISTRY, g_bUpdateBannerAdRegistry ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_SHOWUPDATEBALLOON, g_bShowUpdateBalloon ? BST_CHECKED : BST_UNCHECKED);
 		CheckDlgButton(hDlg, IDC_CHK_OPENNEWVERSIONPAGE, g_bOpenUpdatePage ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(hDlg, IDC_CHK_NOTICEAUTOCLOSE, g_bNoticeAutoClose ? BST_CHECKED : BST_UNCHECKED);
+		SendDlgItemMessage(hDlg, IDC_EDIT_NOTICECLOSE, EM_SETLIMITTEXT, 3, 0);
+		SendDlgItemMessage(hDlg, IDC_SPIN_NOTICECLOSE, UDM_SETRANGE32, NOTICECLOSE_MIN, NOTICECLOSE_MAX);
+		SetDlgItemInt(hDlg, IDC_EDIT_NOTICECLOSE, g_iNoticeCloseSec, FALSE);
+		SendDlgItemMessage(hDlg, IDC_SLIDER_NOTICEOPACITY, TBM_SETRANGE, FALSE, MAKELPARAM(NOTICEOPACITY_MIN, NOTICEOPACITY_MAX));
+		SendDlgItemMessage(hDlg, IDC_SLIDER_NOTICEOPACITY, TBM_SETPAGESIZE, 0, 10);
+		SendDlgItemMessage(hDlg, IDC_SLIDER_NOTICEOPACITY, TBM_SETPOS, TRUE, g_iNoticeOpacity);
+		ShowNoticeOpacity(hDlg);
+		UpdateCheckButtonVisibility(hDlg);
 
 		// 광고 검사 주기: 10 ~ 10000ms, 화살표를 누르고 있으면 증감 폭이 커짐
 		UDACCEL accel[] = {{0, 10}, {2, 100}, {5, 1000}};
-		SendDlgItemMessage(hDlg, IDC_EDIT_UPDATERATE, EM_SETLIMITTEXT, 5, 0);
-		SendDlgItemMessage(hDlg, IDC_SPIN_UPDATERATE, UDM_SETRANGE32, UPDATERATE_MIN, UPDATERATE_MAX);
-		SendDlgItemMessage(hDlg, IDC_SPIN_UPDATERATE, UDM_SETACCEL, ARRAYSIZE(accel), (LPARAM) accel);
-		SetDlgItemInt(hDlg, IDC_EDIT_UPDATERATE, g_iUpdateRate, FALSE);
+		SendDlgItemMessage(hDlg, IDC_EDIT_CHECKINTERVAL, EM_SETLIMITTEXT, 5, 0);
+		SendDlgItemMessage(hDlg, IDC_SPIN_CHECKINTERVAL, UDM_SETRANGE32, CHECKINTERVAL_MIN, CHECKINTERVAL_MAX);
+		SendDlgItemMessage(hDlg, IDC_SPIN_CHECKINTERVAL, UDM_SETACCEL, ARRAYSIZE(accel), (LPARAM) accel);
+		SetDlgItemInt(hDlg, IDC_EDIT_CHECKINTERVAL, g_iCheckInterval, FALSE);
 
 		SetForegroundWindow(hDlg);
 		return TRUE;
@@ -460,16 +553,32 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM 
 		case IDOK:
 		{
 			BOOL bTranslated = FALSE;
-			UINT iUpdateRate = GetDlgItemInt(hDlg, IDC_EDIT_UPDATERATE, &bTranslated, FALSE);
-			if (!bTranslated || iUpdateRate < UPDATERATE_MIN || iUpdateRate > UPDATERATE_MAX) {
+			UINT iCheckInterval = GetDlgItemInt(hDlg, IDC_EDIT_CHECKINTERVAL, &bTranslated, FALSE);
+			if (!bTranslated || iCheckInterval < CHECKINTERVAL_MIN || iCheckInterval > CHECKINTERVAL_MAX) {
 				WCHAR msgboxRange[MAX_LOADSTRING];
 				WCHAR msgboxTitle[MAX_LOADSTRING];
-				LoadStringW(g_hInst, IDS_MSGBOX_UPDATERATE_RANGE, msgboxRange, MAX_LOADSTRING);
+				LoadStringW(g_hInst, IDS_MSGBOX_CHECKINTERVAL_RANGE, msgboxRange, MAX_LOADSTRING);
 				LoadStringW(g_hInst, IDS_APP_NAME, msgboxTitle, MAX_LOADSTRING);
 				MessageBox(hDlg, msgboxRange, msgboxTitle, MB_ICONWARNING);
-				SetFocus(GetDlgItem(hDlg, IDC_EDIT_UPDATERATE));
-				SendDlgItemMessage(hDlg, IDC_EDIT_UPDATERATE, EM_SETSEL, 0, -1);
+				SetFocus(GetDlgItem(hDlg, IDC_EDIT_CHECKINTERVAL));
+				SendDlgItemMessage(hDlg, IDC_EDIT_CHECKINTERVAL, EM_SETSEL, 0, -1);
 				return TRUE;
+			}
+			// 알림 창을 닫을 시간: 1 ~ 300초 (입력할 수 있을 때만 검사)
+			UINT iNoticeCloseSec = GetDlgItemInt(hDlg, IDC_EDIT_NOTICECLOSE, &bTranslated, FALSE);
+			if (IsWindowEnabled(GetDlgItem(hDlg, IDC_EDIT_NOTICECLOSE))
+				&& (!bTranslated || iNoticeCloseSec < NOTICECLOSE_MIN || iNoticeCloseSec > NOTICECLOSE_MAX)) {
+				WCHAR msgboxRange[MAX_LOADSTRING];
+				WCHAR msgboxTitle[MAX_LOADSTRING];
+				LoadStringW(g_hInst, IDS_MSGBOX_NOTICECLOSE_RANGE, msgboxRange, MAX_LOADSTRING);
+				LoadStringW(g_hInst, IDS_APP_NAME, msgboxTitle, MAX_LOADSTRING);
+				MessageBox(hDlg, msgboxRange, msgboxTitle, MB_ICONWARNING);
+				SetFocus(GetDlgItem(hDlg, IDC_EDIT_NOTICECLOSE));
+				SendDlgItemMessage(hDlg, IDC_EDIT_NOTICECLOSE, EM_SETSEL, 0, -1);
+				return TRUE;
+			}
+			if (!bTranslated || iNoticeCloseSec < NOTICECLOSE_MIN || iNoticeCloseSec > NOTICECLOSE_MAX) {
+				SetDlgItemInt(hDlg, IDC_EDIT_NOTICECLOSE, g_iNoticeCloseSec, FALSE); // 꺼져 있어 못 고친 잘못된 값은 저장하지 않음
 			}
 			ApplySettings(hDlg);
 			EndDialog(hDlg, IDOK);
@@ -477,6 +586,16 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM 
 		}
 		case IDCANCEL:
 			EndDialog(hDlg, IDCANCEL);
+			return TRUE;
+		case IDC_CHK_SHOWUPDATEBALLOON:
+		case IDC_CHK_OPENNEWVERSIONPAGE:
+		case IDC_CHK_NOTICEAUTOCLOSE:
+			if (HIWORD(wParam) == BN_CLICKED) UpdateCheckButtonVisibility(hDlg);
+			return TRUE;
+		case IDC_BTN_CHECKUPDATE:
+			// 확인하는 동안 버튼을 막아 두고, 끝나면 WM_UPDATE_CHECK_DONE으로 다시 풂
+			EnableWindow(GetDlgItem(hDlg, IDC_BTN_CHECKUPDATE), FALSE);
+			CheckForUpdateManually(hDlg);
 			return TRUE;
 		}
 		break;
@@ -580,6 +699,12 @@ void ShowContextMenu(HWND hwnd, POINT pt) {
 	hMenu = LoadMenu(g_hInst, MAKEINTRESOURCE(IDR_TRAY_CONTEXTMENU));
 	ModifyMenuW(hMenu, IDM_APP_TITLE, MF_BYCOMMAND | MF_STRING | MF_DISABLED, IDM_APP_TITLE, (LPCWSTR)szFullAppName);
 	HMENU hSubMenu = GetSubMenu(hMenu, 0);
+#ifdef _DEBUG
+	// 디버그 빌드 전용: 현재 버전을 0.0.0.0으로 보고 업데이트 창들을 띄워 봄
+	InsertMenuW(hSubMenu, IDM_EXIT, MF_BYCOMMAND | MF_STRING, IDM_DEBUG_TEST_NOTICE, L"[디버그] 새 버전 알림 창 시험");
+	InsertMenuW(hSubMenu, IDM_EXIT, MF_BYCOMMAND | MF_STRING, IDM_DEBUG_TEST_UPDATE, L"[디버그] 업데이트 내역 창 시험");
+	InsertMenuW(hSubMenu, IDM_EXIT, MF_BYCOMMAND | MF_SEPARATOR, 0, NULL);
+#endif
 	SetForegroundWindow(hwnd); // our window must be foreground before calling TrackPopupMenu or the menu will not disappear when the user clicks away
 	// respect menu drop alignment
 	UINT uFlags = TPM_RIGHTBUTTON;
